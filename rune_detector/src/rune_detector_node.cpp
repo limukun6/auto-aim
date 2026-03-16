@@ -31,6 +31,9 @@
 // project
 #include "auto_aim_interfaces/msg/rune.hpp"
 #include "auto_aim_interfaces/srv/set_mode.hpp"
+#include "rune_detector/rune_detector.hpp"
+#include "rune_detector/rune_detector_yolo11n.hpp"
+#include "rune_detector/types.hpp"
 
 namespace rm_auto_aim
 {
@@ -41,10 +44,15 @@ RuneDetectorNode::RuneDetectorNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(this->get_logger(), "Starting RuneDetectorNode with Tiger Core!");
 
     frame_id_ = declare_parameter("frame_id", "camera_optical_frame");
-    binary_thresh_ = declare_parameter("binary_thresh", 100);
-    detect_color_ = declare_parameter("detect_color", 1) == 0 ? PixChannel::RED : PixChannel::BLUE;
-
-    tiger_detector_ = initDetector();
+    detect_r_tag_ = declare_parameter("detect_r_tag", true);
+    binary_thresh_ = declare_parameter("min_lightness", 100);
+    use_yolo11n_ = declare_parameter("use_yolo11n", false);
+    yolo_model_url_ = declare_parameter(
+        "yolo_model_url", std::string("package://rune_detector/model/best_decoded.onnx"));
+    yolo_device_ = declare_parameter("yolo_device", std::string("CPU"));
+    yolo_class_conf_ = declare_parameter("yolo_class_conf", 0.35);
+    yolo_kpt_conf_ = declare_parameter("yolo_kpt_conf", 0.25);
+    declare_parameter("detect_color", 1);
 
     rune_pub_ = this->create_publisher<auto_aim_interfaces::msg::Rune>(
         "rune_detector/rune", rclcpp::SensorDataQoS());
@@ -75,8 +83,35 @@ std::unique_ptr<::RuneDetector> RuneDetectorNode::initDetector()
     on_set_parameters_callback_handle_ = this->add_on_set_parameters_callback(
         std::bind(&RuneDetectorNode::onSetParameters, this, std::placeholders::_1));
 
-    return ::RuneDetector::make_detector();
-}
+    if (use_yolo11n_) {
+        if (yolo_model_url_.empty()) {
+            RCLCPP_ERROR(this->get_logger(), "use_yolo11n=true but yolo_model_url is empty");
+            return nullptr;
+        }
+
+        try {
+            RuneDetectorConfig cfg;
+            cfg.class_conf_threshold = static_cast<float>(yolo_class_conf_);
+            cfg.kpt_conf_threshold = static_cast<float>(yolo_kpt_conf_);
+            cfg.execution_provider = yolo_device_;
+
+            const std::string model_path = resolveURL(yolo_model_url_);
+            rune_yolo_detector_ = std::make_unique<Detector>(model_path, cfg);
+            RCLCPP_INFO(this->get_logger(), "Initialized YOLO11n detector: %s", model_path.c_str());
+        } catch (const std::exception & e) {
+            RCLCPP_ERROR(this->get_logger(), "Failed to initialize YOLO11n detector: %s", e.what());
+            rune_yolo_detector_.reset();
+            return nullptr;
+        }
+
+        return nullptr;
+    }
+
+    rune_yolo_detector_.reset();
+
+    // 创建检测器
+    auto rune_detector =
+        std::make_unique<RuneDetector>(max_iterations_, distance_threshold_, prob_threshold_);
 
 void RuneDetectorNode::rectLongEndpoints(const cv::RotatedRect & r, cv::Point2f & a, cv::Point2f & b)
 {
@@ -123,12 +158,28 @@ void RuneDetectorNode::imageCallback(const sensor_msgs::msg::Image::ConstSharedP
     timestamp = rclcpp::Time(msg->header.stamp);
     frame_id_ = msg->header.frame_id;
 
-    cv::Mat src_img;
-    try {
-        src_img = cv_bridge::toCvCopy(msg, "bgr8")->image;
-    } catch (const cv_bridge::Exception & e) {
-        RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
-        return;
+    // 将图像推送到检测器（YOLO / 传统二选一）
+    const auto detect_color = static_cast<EnemyColor>(get_parameter("detect_color").as_int());
+    detect_color_ = detect_color;
+    std::vector<RuneObject> objs;
+
+    if (use_yolo11n_) {
+        if (!rune_yolo_detector_) {
+            RCLCPP_ERROR_THROTTLE(
+                this->get_logger(), *this->get_clock(), 1000,
+                "YOLO11n detector is not initialized");
+            return;
+        }
+        objs = rune_yolo_detector_->detectRune(src_img, detect_color);
+    } else {
+        if (!rune_detector_) {
+            RCLCPP_ERROR_THROTTLE(
+                this->get_logger(), *this->get_clock(), 1000,
+                "Legacy rune detector is not initialized");
+            return;
+        }
+        rune_detector_->detect_color = detect_color;
+        objs = rune_detector_->detectRune(src_img, binary_thresh_);
     }
 
     DetectorInput input;
@@ -152,25 +203,36 @@ void RuneDetectorNode::imageCallback(const sensor_msgs::msg::Image::ConstSharedP
     auto_aim_interfaces::msg::Rune rune_msg;
     rune_msg.header.frame_id = frame_id_;
     rune_msg.header.stamp = timestamp;
-    rune_msg.is_lost = true;
 
-    if (!rune_groups_.empty())
-    {
-        auto rune_group = RuneGroup::cast(rune_groups_.front());
-        FeatureNode_ptr target_tracker = nullptr;
-        for (auto & tr : rune_group->getTrackers())
-        {
-            auto tracker = TrackingFeatureNode::cast(tr);
-            if (!tracker || tracker->getHistoryNodes().empty())
-                continue;
-            auto combo = RuneCombo::cast(tracker->getHistoryNodes().front());
-            if (!combo)
-                continue;
-            auto type = combo->getRuneType();
-            if (type == ::RuneType::PENDING_STRUCK)
-            {
-                target_tracker = tr;
-                break;
+    if (!objs.empty()) {
+        if (!use_yolo11n_) {
+            cv::Point2f r_tag;
+            cv::Mat binary_roi = cv::Mat::zeros(1, 1, CV_8UC3);
+            if (detect_r_tag_ && rune_detector_) {
+                // 使用传统方法检测 R 标签
+                cv::Point2f prior = std::accumulate(
+                    objs.begin(), objs.end(), cv::Point2f(0, 0),
+                    [n = static_cast<float>(objs.size())](cv::Point2f p, auto & o) {
+                        return p + o.pts.getRCenter() / n;
+                    });
+                std::tie(r_tag, binary_roi) = rune_detector_->detectRTag(src_img, prior);
+            } else {
+                r_tag = std::accumulate(
+                    objs.begin(), objs.end(), cv::Point2f(0, 0),
+                    [n = static_cast<float>(objs.size())](cv::Point2f p, auto & o) {
+                        return p + o.pts.getRCenter() / n;
+                    });
+            }
+
+            std::for_each(
+                objs.begin(), objs.end(), [r = r_tag](RuneObject & obj) { obj.pts.r_center = r; });
+
+            // 绘制二值化 ROI
+            if (debug_ && !debug_img.empty()) {
+                cv::Rect roi =
+                    cv::Rect(debug_img.cols - binary_roi.cols, 0, binary_roi.cols, binary_roi.rows);
+                binary_roi.copyTo(debug_img(roi));
+                cv::rectangle(debug_img, roi, cv::Scalar(150, 150, 150), 2);
             }
         }
 
@@ -250,7 +312,7 @@ rcl_interfaces::msg::SetParametersResult RuneDetectorNode::onSetParameters(
 {
     rcl_interfaces::msg::SetParametersResult result;
     for (const auto & param : parameters) {
-        if (param.get_name() == "binary_thresh") {
+        if (param.get_name() == "binary_thresh" || param.get_name() == "min_lightness") {
             binary_thresh_ = param.as_int();
         }
         if (param.get_name() == "detect_color") {

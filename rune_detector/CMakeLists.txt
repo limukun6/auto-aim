@@ -18,10 +18,19 @@ find_package(Ceres REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 ament_auto_find_build_dependencies()
 
-# Tiger Core: reuse third_party from rune_detector_for_all
-set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/rm_vision_core ${CMAKE_CURRENT_BINARY_DIR}/rm_vision_core)
+get_filename_component(THIRD_PARTY_INSTALL_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party_install"
+  ABSOLUTE
+)
+
+if(NOT EXISTS "${THIRD_PARTY_INSTALL_DIR}/include" OR NOT EXISTS "${THIRD_PARTY_INSTALL_DIR}/lib")
+  message(FATAL_ERROR "third_party_install is incomplete: ${THIRD_PARTY_INSTALL_DIR}")
+endif()
+
+set(ONNXRUNTIME_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party_install")
+set(ONNXRUNTIME_INCLUDE_DIR "${ONNXRUNTIME_ROOT}/include")
+set(ONNXRUNTIME_LIBRARY_DIR "${ONNXRUNTIME_ROOT}/lib")
+find_library(ONNXRUNTIME_LIB onnxruntime HINTS ${ONNXRUNTIME_LIBRARY_DIR})
 
 ###########
 ## Build ##
@@ -31,16 +40,8 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
   DIRECTORY src
 )
 
-target_link_libraries(${PROJECT_NAME}
-  ${OpenCV_LIBS}
-  ${EIGEN3_LIBS}
-  Ceres::ceres
-  VisCore_rune_detector
-  VisCore_core
-  VisCore_rune_group
-  ament_index_cpp::ament_index_cpp)
-target_include_directories(${PROJECT_NAME} PUBLIC ${OpenCV_INCLUDE_DIRS} ${EIGEN3_INCLUDE_DIRS} )
-target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra)
+target_link_libraries(${PROJECT_NAME} ${OpenCV_LIBS} ${EIGEN3_LIBS} ${ONNXRUNTIME_LIB})
+target_include_directories(${PROJECT_NAME} PUBLIC ${OpenCV_INCLUDE_DIRS} ${EIGEN3_INCLUDE_DIRS} ${ONNXRUNTIME_INCLUDE_DIR} )
 
 rclcpp_components_register_node(${PROJECT_NAME}
   PLUGIN rm_auto_aim::RuneDetectorNode
@@ -55,5 +56,6 @@ endif()
 ament_auto_package(
   INSTALL_TO_SHARE
   docs
+  model
 )
 

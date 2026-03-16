@@ -47,6 +47,8 @@
 // project
 #include "auto_aim_interfaces/msg/rune.hpp"
 #include "auto_aim_interfaces/srv/set_mode.hpp"
+#include "rune_detector/rune_detector.hpp"
+#include "rune_detector/rune_detector_yolo11n.hpp"
 #include "rune_detector/types.hpp"
 
 namespace rm_auto_aim
@@ -88,9 +90,21 @@ private:
     // Enable/Disable Rune Detector
     rclcpp::Service<auto_aim_interfaces::srv::SetMode>::SharedPtr set_rune_mode_srv_;
 
-    // Tiger Core detector与特征缓存
-    std::unique_ptr<::RuneDetector> tiger_detector_;
-    std::vector<FeatureNode_ptr> rune_groups_{};
+    // Rune detector
+    std::unique_ptr<RuneDetector> rune_detector_;
+    std::unique_ptr<Detector> rune_yolo_detector_;
+
+    // Rune params
+    int max_iterations_;         // 最大迭代次数(RANSAC)
+    double distance_threshold_;  // 距离阈值(RANSAC)
+    double prob_threshold_;      // 可信度阈值(匹配)
+    bool use_yolo11n_;           // 是否使用 YOLO11n 检测器
+    std::string yolo_model_url_; // 模型路径（支持 package://）
+    std::string yolo_device_;    // 推理设备（CPU/GPU/AUTO）
+    double yolo_class_conf_;     // YOLO 类别置信度阈值
+    double yolo_kpt_conf_;       // YOLO 关键点置信度阈值
+    EnemyColor detect_color_;    // 检测颜色
+    bool is_rune_;
 
     // Params
     PixChannel detect_color_;    // 检测颜色
